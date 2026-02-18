@@ -434,7 +434,12 @@ def convert_chat_to_response_request(chat_request: ChatCompletionRequest) -> Dic
                 # 其他类型直接保留
                 converted_tools.append(tool)
         response_request["tools"] = converted_tools
-    
+
+        # 对齐 Codex：只要声明了 tools 且未显式指定 tool_choice，就默认 auto
+        # 否则部分上游会退化为“文本形式的工具调用”，导致脏字符混入 content
+        if chat_request.tool_choice is None and converted_tools:
+            response_request["tool_choice"] = "auto"
+
     if chat_request.tool_choice is not None:
         response_request["tool_choice"] = chat_request.tool_choice
     
@@ -513,13 +518,204 @@ def create_chat_stream_chunk(
 
 # ==================== 流式响应处理 ====================
 
+def extract_tool_names(tools: Any) -> set[str]:
+    """从 tools 定义中提取可用工具名（兼容 Chat/Responses 两种格式）。"""
+    if not isinstance(tools, list):
+        return set()
+
+    names: set[str] = set()
+    for tool in tools:
+        if not isinstance(tool, dict):
+            continue
+
+        tool_type = tool.get("type")
+        if tool_type != "function":
+            continue
+
+        # Responses API 形式: {"type":"function","name":"xxx",...}
+        name = tool.get("name")
+        if isinstance(name, str) and name.strip():
+            names.add(name.strip())
+            continue
+
+        # Chat API 形式: {"type":"function","function":{"name":"xxx",...}}
+        func = tool.get("function")
+        if isinstance(func, dict):
+            func_name = func.get("name")
+            if isinstance(func_name, str) and func_name.strip():
+                names.add(func_name.strip())
+
+    return names
+
+
+def _sanitize_json_text(raw: str) -> str:
+    """
+    将“看起来像 JSON”的文本尽量修复成可被 json.loads 解析的 JSON。
+
+    主要用于兼容模型在字符串字面量中输出了原始换行/控制字符的情况。
+    """
+    out: list[str] = []
+    in_string = False
+    escape = False
+
+    for ch in raw:
+        if in_string:
+            if escape:
+                out.append(ch)
+                escape = False
+                continue
+
+            if ch == "\\":
+                out.append(ch)
+                escape = True
+                continue
+
+            # JSON 不允许字符串中出现未转义控制字符
+            codepoint = ord(ch)
+            if ch == "\n":
+                out.append("\\n")
+                continue
+            if ch == "\r":
+                out.append("\\r")
+                continue
+            if ch == "\t":
+                out.append("\\t")
+                continue
+            if codepoint < 0x20:
+                out.append(f"\\u{codepoint:04x}")
+                continue
+
+            if ch == '"':
+                in_string = False
+            out.append(ch)
+        else:
+            if ch == '"':
+                in_string = True
+            out.append(ch)
+
+    return "".join(out)
+
+
+def _extract_balanced_json_object(text: str, start_index: int) -> Optional[tuple[str, int]]:
+    """从 start_index 开始提取一个大括号平衡的 JSON 对象子串，返回 (object_text, end_index)。"""
+    if start_index < 0 or start_index >= len(text) or text[start_index] != "{":
+        return None
+
+    depth = 0
+    in_string = False
+    escape = False
+
+    for i in range(start_index, len(text)):
+        ch = text[i]
+
+        if in_string:
+            if escape:
+                escape = False
+            elif ch == "\\":
+                escape = True
+            elif ch == '"':
+                in_string = False
+            continue
+
+        if ch == '"':
+            in_string = True
+            continue
+
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return text[start_index : i + 1], i + 1
+
+    return None
+
+
+def parse_text_tool_call(
+    content: str,
+    allowed_tool_names: set[str],
+) -> Optional[tuple[str, str, Dict[str, Any]]]:
+    """
+    兼容解析“文本形式的工具调用”并转换为结构化 tool_calls。
+
+    示例（来自日志）：
+      ... assistant to=functions.astrbot_execute_shell ... {"command":"...\\n..."}
+
+    返回 (clean_content, tool_name, args_dict)，失败返回 None。
+    """
+    if not content:
+        return None
+
+    marker = "to=functions."
+    marker_index = content.find(marker)
+    if marker_index < 0:
+        return None
+
+    name_start = marker_index + len(marker)
+    name_end = name_start
+    while name_end < len(content):
+        ch = content[name_end]
+        if ch.isalnum() or ch == "_":
+            name_end += 1
+            continue
+        break
+
+    tool_name = content[name_start:name_end].strip()
+    if not tool_name:
+        return None
+
+    if allowed_tool_names and tool_name not in allowed_tool_names:
+        return None
+
+    brace_start = content.find("{", name_end)
+    if brace_start < 0:
+        return None
+
+    extracted = _extract_balanced_json_object(content, brace_start)
+    if not extracted:
+        return None
+
+    raw_obj, _ = extracted
+    try:
+        args = json.loads(_sanitize_json_text(raw_obj))
+    except Exception:
+        return None
+
+    # 尽量把 “assistant ... to=functions.xxx” 这段也从 content 中移除
+    tag_start = marker_index
+    assistant_index = content.rfind("assistant", max(0, marker_index - 64), marker_index)
+    if assistant_index != -1:
+        tag_start = assistant_index
+
+    prefix = content[:tag_start]
+    # 如果工具标签前有少量噪声，优先保留到最近的句末/换行
+    last_boundary = max(
+        prefix.rfind("\n"),
+        prefix.rfind("。"),
+        prefix.rfind("."),
+        prefix.rfind("!"),
+        prefix.rfind("?"),
+    )
+    if last_boundary != -1 and (len(prefix) - last_boundary) <= 80:
+        prefix = prefix[: last_boundary + 1]
+
+    return prefix.rstrip(), tool_name, args
+
+
 class ResponseStreamProcessor:
     """处理 Response API 的流式响应"""
     
-    def __init__(self, chat_id: str, model: str, include_usage: bool = False):
+    def __init__(
+        self,
+        chat_id: str,
+        model: str,
+        include_usage: bool = False,
+        allowed_tool_names: Optional[set[str]] = None,
+    ):
         self.chat_id = chat_id
         self.model = model
         self.include_usage = include_usage
+        self.allowed_tool_names = allowed_tool_names or set()
         self.accumulated_content = ""
         self.accumulated_reasoning = ""
         self.usage = None
@@ -527,6 +723,9 @@ class ResponseStreamProcessor:
         self.current_output_index = None
         self.tool_calls = []
         self.current_tool_call = None
+        self.current_tool_call_index: Optional[int] = None
+        self.emitted_tool_call_ids: set[str] = set()
+        self.current_tool_call_has_args_delta = False
     
     def process_event(self, event_type: str, event_data: Dict[str, Any]) -> List[str]:
         """处理单个 SSE 事件，返回要发送的 Chat chunks"""
@@ -545,6 +744,7 @@ class ResponseStreamProcessor:
             self.current_output_index = event_data.get("output_index", 0)
             if item.get("type") == "function_call":
                 # 工具调用开始
+                self.current_tool_call_index = len(self.tool_calls)
                 self.current_tool_call = {
                     "id": item.get("call_id", f"call_{uuid.uuid4().hex[:8]}"),
                     "type": "function",
@@ -553,6 +753,20 @@ class ResponseStreamProcessor:
                         "arguments": ""
                     }
                 }
+                self.current_tool_call_has_args_delta = False
+                # 先发送一次包含 id/name 的 tool_calls delta，提升兼容性
+                tool_call_delta = {
+                    "tool_calls": [
+                        {
+                            "index": self.current_tool_call_index,
+                            "id": self.current_tool_call["id"],
+                            "type": "function",
+                            "function": {"name": self.current_tool_call["function"]["name"], "arguments": ""},
+                        }
+                    ]
+                }
+                chunks.append(create_chat_stream_chunk(self.chat_id, self.model, tool_call_delta))
+                self.emitted_tool_call_ids.add(self.current_tool_call["id"])
         
         elif event_type == "response.output_text.delta":
             # 文本增量
@@ -586,16 +800,27 @@ class ResponseStreamProcessor:
                     self.chat_id, self.model,
                     {"reasoning_content": delta_text}
                 ))
-        
+
+        elif event_type == "response.reasoning_text.delta":
+            # 推理原始内容增量（一些上游会用该事件）
+            delta_text = event_data.get("delta", "")
+            if delta_text:
+                self.accumulated_reasoning += delta_text
+                chunks.append(create_chat_stream_chunk(
+                    self.chat_id, self.model,
+                    {"reasoning_content": delta_text}
+                ))
+
         elif event_type == "response.function_call_arguments.delta":
             # 函数调用参数增量
             delta_args = event_data.get("delta", "")
             if self.current_tool_call and delta_args:
                 self.current_tool_call["function"]["arguments"] += delta_args
+                self.current_tool_call_has_args_delta = True
                 # 发送工具调用增量
                 tool_call_delta = {
                     "tool_calls": [{
-                        "index": len(self.tool_calls),
+                        "index": self.current_tool_call_index or 0,
                         "function": {"arguments": delta_args}
                     }]
                 }
@@ -609,10 +834,93 @@ class ResponseStreamProcessor:
             if self.current_tool_call:
                 self.tool_calls.append(self.current_tool_call)
                 self.current_tool_call = None
+                self.current_tool_call_index = None
+                self.current_tool_call_has_args_delta = False
         
         elif event_type == "response.output_item.done":
             # 单个输出项完成
-            pass
+            item = event_data.get("item", {})
+            if not isinstance(item, dict):
+                return chunks
+
+            item_type = item.get("type")
+
+            # 兼容：一些上游不发送 function_call_arguments.*，只在 output_item.done 给全量 arguments
+            if item_type in ("function_call", "custom_tool_call"):
+                call_id = item.get("call_id") or item.get("id") or f"call_{uuid.uuid4().hex[:8]}"
+                if any(tc.get("id") == call_id for tc in self.tool_calls):
+                    return chunks
+
+                name = item.get("name", "")
+
+                if item_type == "custom_tool_call":
+                    raw_input = item.get("input", "")
+                    if isinstance(raw_input, (dict, list)):
+                        arguments = json.dumps(raw_input, ensure_ascii=False)
+                    else:
+                        raw_input = "" if raw_input is None else str(raw_input)
+                        try:
+                            json.loads(raw_input)
+                            arguments = raw_input
+                        except Exception:
+                            arguments = json.dumps({"input": raw_input}, ensure_ascii=False)
+                else:
+                    arguments = item.get("arguments", "") or ""
+
+                if self.current_tool_call and self.current_tool_call.get("id") == call_id:
+                    if arguments and not self.current_tool_call_has_args_delta:
+                        self.current_tool_call["function"]["arguments"] = arguments
+                        chunks.append(create_chat_stream_chunk(
+                            self.chat_id, self.model,
+                            {"tool_calls": [{"index": self.current_tool_call_index or 0, "function": {"arguments": arguments}}]}
+                        ))
+                    self.tool_calls.append(self.current_tool_call)
+                    self.current_tool_call = None
+                    self.current_tool_call_index = None
+                    self.current_tool_call_has_args_delta = False
+                    return chunks
+
+                idx = len(self.tool_calls)
+                tool_call = {
+                    "id": call_id,
+                    "type": "function",
+                    "function": {"name": name, "arguments": arguments},
+                }
+                self.tool_calls.append(tool_call)
+
+                if call_id not in self.emitted_tool_call_ids:
+                    chunks.append(create_chat_stream_chunk(
+                        self.chat_id, self.model,
+                        {
+                            "tool_calls": [
+                                {
+                                    "index": idx,
+                                    "id": call_id,
+                                    "type": "function",
+                                    "function": {"name": name, "arguments": arguments},
+                                }
+                            ]
+                        }
+                    ))
+                    self.emitted_tool_call_ids.add(call_id)
+                return chunks
+
+            # 兼容：一些上游不发送 output_text.delta，仅在 output_item.done 返回完整 message
+            if item_type == "message" and item.get("role") == "assistant" and not self.accumulated_content:
+                content_items = item.get("content", [])
+                if isinstance(content_items, list):
+                    text = "".join(
+                        str(part.get("text", ""))
+                        for part in content_items
+                        if isinstance(part, dict) and part.get("type") in ("output_text", "text")
+                    )
+                    if text:
+                        self.accumulated_content = text
+                        chunks.append(create_chat_stream_chunk(
+                            self.chat_id, self.model,
+                            {"content": text}
+                        ))
+                        return chunks
         
         elif event_type == "response.completed":
             # 响应完成
@@ -621,7 +929,10 @@ class ResponseStreamProcessor:
         
         elif event_type == "response.done":
             # 所有响应完成 (兼容不同的事件名)
-            if "usage" in event_data:
+            response_data = event_data.get("response")
+            if isinstance(response_data, dict) and "usage" in response_data:
+                self.usage = response_data.get("usage")
+            elif "usage" in event_data:
                 self.usage = event_data.get("usage")
         
         return chunks
@@ -634,10 +945,11 @@ class ResponseStreamProcessor:
         chat_usage = convert_response_usage_to_chat_usage(self.usage) if self.include_usage else None
         
         # 发送完成信号
+        finish_reason = "tool_calls" if self.tool_calls else "stop"
         finish_chunk = create_chat_stream_chunk(
             self.chat_id, self.model,
             {},
-            finish_reason="stop",
+            finish_reason=finish_reason,
             usage=chat_usage
         )
         chunks.append(finish_chunk)
@@ -647,6 +959,21 @@ class ResponseStreamProcessor:
     
     def get_accumulated_response(self) -> Dict[str, Any]:
         """获取累积的完整响应（用于非流式模式）"""
+        # 兼容：上游偶发把工具调用以“文本标记”的形式输出在 content 中
+        if not self.tool_calls and self.allowed_tool_names:
+            parsed = parse_text_tool_call(self.accumulated_content, self.allowed_tool_names)
+            if parsed:
+                clean_content, tool_name, args_dict = parsed
+                call_id = f"call_{uuid.uuid4().hex[:24]}"
+                self.accumulated_content = clean_content
+                self.tool_calls = [
+                    {
+                        "id": call_id,
+                        "type": "function",
+                        "function": {"name": tool_name, "arguments": json.dumps(args_dict, ensure_ascii=False)},
+                    }
+                ]
+
         message = {
             "role": "assistant",
             "content": self.accumulated_content
@@ -812,7 +1139,12 @@ async def handle_stream_response(
     """处理流式响应"""
     
     async def stream_generator():
-        processor = ResponseStreamProcessor(chat_id, model, include_usage)
+        processor = ResponseStreamProcessor(
+            chat_id,
+            model,
+            include_usage,
+            allowed_tool_names=extract_tool_names(request_body.get("tools")),
+        )
         current_event_type = None
         response = None
         start_time = time.monotonic()
@@ -911,7 +1243,40 @@ async def handle_stream_response(
                         
                         try:
                             event_data = json.loads(data_str)
+                            effective_event_type = current_event_type or event_data.get("type")
                             logger.debug(f"解析事件数据: type={event_data.get('type', current_event_type)}")
+
+                            # Responses SSE 的失败/不完整事件：错误通常在 response.error 或 incomplete_details 中
+                            if effective_event_type in ("response.failed", "response.incomplete"):
+                                response_obj = event_data.get("response", {}) if isinstance(event_data, dict) else {}
+                                error_info = response_obj.get("error") if isinstance(response_obj, dict) else None
+                                if not isinstance(error_info, dict):
+                                    error_info = event_data.get("error") if isinstance(event_data, dict) else None
+                                if not isinstance(error_info, dict):
+                                    error_info = {}
+
+                                incomplete_reason = ""
+                                if effective_event_type == "response.incomplete" and isinstance(response_obj, dict):
+                                    details = response_obj.get("incomplete_details")
+                                    if isinstance(details, dict):
+                                        incomplete_reason = str(details.get("reason") or "")
+
+                                error_message = str(error_info.get("message") or "") or (
+                                    f"Incomplete response: {incomplete_reason}"
+                                    if incomplete_reason
+                                    else "Upstream response failed"
+                                )
+                                error_code = error_info.get("code")
+
+                                error_output = {
+                                    "error": {
+                                        "message": error_message,
+                                        "type": error_info.get("type") or "upstream_error",
+                                        "code": error_code,
+                                    }
+                                }
+                                yield f"data: {json.dumps(error_output, ensure_ascii=False)}\n\n"
+                                return
                             
                             # 检查是否为上游错误响应（如账户池无可用、配额不足）
                             if "error" in event_data:
@@ -1024,7 +1389,12 @@ async def handle_non_stream_response(
 ) -> JSONResponse:
     """处理非流式响应 - 收集完整的流式响应后返回"""
     
-    processor = ResponseStreamProcessor(chat_id, model, include_usage=True)
+    processor = ResponseStreamProcessor(
+        chat_id,
+        model,
+        include_usage=True,
+        allowed_tool_names=extract_tool_names(request_body.get("tools")),
+    )
     current_event_type = None
     
     try:
@@ -1103,7 +1473,39 @@ async def handle_non_stream_response(
                     
                     try:
                         event_data = json.loads(data_str)
+                        effective_event_type = current_event_type or event_data.get("type")
                         logger.debug(f"解析事件数据: type={event_data.get('type', current_event_type)}")
+
+                        if effective_event_type in ("response.failed", "response.incomplete"):
+                            response_obj = event_data.get("response", {}) if isinstance(event_data, dict) else {}
+                            error_info = response_obj.get("error") if isinstance(response_obj, dict) else None
+                            if not isinstance(error_info, dict):
+                                error_info = event_data.get("error") if isinstance(event_data, dict) else None
+                            if not isinstance(error_info, dict):
+                                error_info = {}
+
+                            incomplete_reason = ""
+                            if effective_event_type == "response.incomplete" and isinstance(response_obj, dict):
+                                details = response_obj.get("incomplete_details")
+                                if isinstance(details, dict):
+                                    incomplete_reason = str(details.get("reason") or "")
+
+                            error_message = str(error_info.get("message") or "") or (
+                                f"Incomplete response: {incomplete_reason}"
+                                if incomplete_reason
+                                else "Upstream response failed"
+                            )
+
+                            return JSONResponse(
+                                status_code=502,
+                                content={
+                                    "error": {
+                                        "message": error_message,
+                                        "type": error_info.get("type") or "upstream_error",
+                                        "code": error_info.get("code"),
+                                    }
+                                },
+                            )
                         
                         # 检查是否为上游错误响应（如账户池无可用、配额不足）
                         if "error" in event_data:
