@@ -169,6 +169,90 @@ class ChatCompletionResponse(BaseModel):
 
 # ==================== 转换函数 ====================
 
+def normalize_role_for_responses(role: str) -> str:
+    """规范化角色：Response API 不支持 system 角色，将其转换为 developer。"""
+    return "developer" if role == "system" else role
+
+
+def convert_chat_content_to_responses_content(
+    content: Optional[Union[str, List[Dict[str, Any]]]],
+    role: str,
+) -> List[Dict[str, Any]]:
+    """
+    将 Chat API 的 message.content 统一转换为 Response API 的 content items 数组。
+    
+    关键点：
+    - user/developer 使用 input_*（如 input_text/input_image）
+    - assistant 使用 output_*（如 output_text），避免 Codex 系列严格校验报错
+    - 兼容 Chat 形态（type=text/image_url）与已是 Response 形态（input_text/output_text 等）
+    """
+    normalized_role = normalize_role_for_responses(role)
+    text_item_type = "output_text" if normalized_role == "assistant" else "input_text"
+
+    if content is None:
+        return []
+
+    if isinstance(content, str):
+        return [{"type": text_item_type, "text": content}]
+
+    if not isinstance(content, list):
+        return [{"type": text_item_type, "text": str(content)}]
+
+    converted: List[Dict[str, Any]] = []
+    for part in content:
+        if isinstance(part, str):
+            converted.append({"type": text_item_type, "text": part})
+            continue
+
+        if not isinstance(part, dict):
+            converted.append({"type": text_item_type, "text": str(part)})
+            continue
+
+        part_type = (part.get("type") or "").strip()
+
+        if part_type == "text":
+            converted.append({"type": text_item_type, "text": part.get("text", "")})
+            continue
+
+        if part_type == "image_url":
+            # 仅对 user/developer 转换为 input_image，避免在 assistant 历史里出现 input_* 导致严格校验失败
+            if normalized_role in ("user", "developer"):
+                image_url_obj = part.get("image_url", {})
+                if isinstance(image_url_obj, dict):
+                    image_url = image_url_obj.get("url", "")
+                else:
+                    image_url = str(image_url_obj)
+                converted.append({"type": "input_image", "image_url": image_url})
+            else:
+                # assistant 的 image_url 不做强制转换，尽量保持原样
+                converted.append(part)
+            continue
+
+        if part_type in ("input_text", "output_text"):
+            if part_type != text_item_type:
+                # 修正历史消息中的错配：assistant 不应出现 input_text，user/developer 不应出现 output_text
+                fixed_part = dict(part)
+                fixed_part["type"] = text_item_type
+                if "text" not in fixed_part:
+                    fixed_part["text"] = ""
+                converted.append(fixed_part)
+            else:
+                converted.append(part)
+            continue
+
+        if part_type == "refusal":
+            refusal_text = part.get("refusal")
+            if refusal_text is None:
+                refusal_text = part.get("text", "")
+            converted.append({"type": "refusal", "refusal": refusal_text})
+            continue
+
+        # 已是 Response 形态或未知类型，尽量原样保留
+        converted.append(part)
+
+    return converted
+
+
 def convert_chat_to_response_request(chat_request: ChatCompletionRequest) -> Dict[str, Any]:
     """将 Chat API 请求转换为 Response API 请求"""
     
@@ -239,7 +323,7 @@ def convert_chat_to_response_request(chat_request: ChatCompletionRequest) -> Dic
         if msg.role == "assistant" and msg.tool_calls:
             # 先添加 assistant 消息内容（如果有）
             if msg.content:
-                content = msg.content if isinstance(msg.content, str) else msg.content
+                content = convert_chat_content_to_responses_content(msg.content, "assistant")
                 item = {
                     "type": "message",
                     "role": "assistant",
@@ -293,51 +377,9 @@ def convert_chat_to_response_request(chat_request: ChatCompletionRequest) -> Dic
                     input_items.append(func_call_item)
             continue
         
-        # 处理 content 字段，转换多模态内容格式
-        if msg.content is None:
-            # content 为空（通常在 assistant 消息有 tool_calls 时）
-            converted_content = ""
-        elif isinstance(msg.content, str):
-            # 纯文本内容
-            converted_content = msg.content
-        elif isinstance(msg.content, list):
-            # 多模态内容，需要转换格式
-            converted_content = []
-            for part in msg.content:
-                if isinstance(part, dict):
-                    part_type = part.get("type", "")
-                    if part_type == "text":
-                        # 文本部分: Chat 格式 {"type": "text", "text": "..."} 
-                        # -> Response 格式 {"type": "input_text", "text": "..."}
-                        converted_content.append({
-                            "type": "input_text",
-                            "text": part.get("text", "")
-                        })
-                    elif part_type == "image_url":
-                        # 图片部分: Chat 格式 {"type": "image_url", "image_url": {"url": "..."}}
-                        # -> Response 格式 {"type": "input_image", "image_url": "..."}
-                        image_url_obj = part.get("image_url", {})
-                        if isinstance(image_url_obj, dict):
-                            image_url = image_url_obj.get("url", "")
-                        else:
-                            image_url = str(image_url_obj)
-                        converted_content.append({
-                            "type": "input_image",
-                            "image_url": image_url
-                        })
-                    else:
-                        # 其他类型直接保留
-                        converted_content.append(part)
-                else:
-                    converted_content.append(part)
-        else:
-            converted_content = msg.content
-        
-        # 检查角色类型
-        # Response API 不支持 system 角色，将其转换为 developer 角色
-        role = msg.role
-        if role == "system":
-            role = "developer"
+        # 处理角色与 content 字段：Codex 系列模型对 assistant 内容类型校验更严格
+        role = normalize_role_for_responses(msg.role)
+        converted_content = convert_chat_content_to_responses_content(msg.content, role)
         
         item = {
             "type": "message",

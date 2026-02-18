@@ -1,10 +1,48 @@
-﻿################################################################################
-# 此 .gitignore 文件已由 Microsoft(R) Visual Studio 自动创建。
-################################################################################
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
 
+# Virtual environments
+.venv/
+venv/
+env/
 
-/.vs
-/.env
-*.md
-Docker构建.md
-错误日志.md
+# Environment variables / secrets
+.env
+.env.*
+!.env.example
+
+# Tests / coverage / type checking
+.pytest_cache/
+.coverage
+coverage.xml
+htmlcov/
+.tox/
+.nox/
+.mypy_cache/
+.pyright/
+.ruff_cache/
+
+# Build artifacts
+build/
+dist/
+*.egg-info/
+
+# Logs
+*.log
+logs/
+
+# IDE / editor
+.vscode/
+.idea/
+*.iml
+*.swp
+*~
+
+# OS junk
+.DS_Store
+Thumbs.db
+
+# Visual Studio
+.vs/

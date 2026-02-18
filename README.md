@@ -196,6 +196,8 @@ curl -H "Authorization: Bearer YOUR_API_KEY" http://localhost:8000/v1/models
 
 
 > 注意：`system` 角色会自动转换为 `developer` 角色（Response API 规范）
+>
+> 另外：为兼容 Codex 系列模型对 Responses 协议的严格校验，`user/developer` 消息内容会转换为 `input_*`（如 `input_text`/`input_image`），`assistant` 历史消息内容会转换为 `output_*`（如 `output_text`）。
 
 ## 📝 响应格式
 
